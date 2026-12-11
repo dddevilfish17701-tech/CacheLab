@@ -1,0 +1,187 @@
+\documentclass[11pt,a4paper]{ctexart}
+
+\usepackage{geometry}
+\geometry{left=2.4cm,right=2.4cm,top=2.5cm,bottom=2.5cm}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=blue!60!black}
+
+\definecolor{codebg}{RGB}{248,248,248}
+\definecolor{codekw}{RGB}{0,90,170}
+\definecolor{codecom}{RGB}{110,140,110}
+\definecolor{codenum}{RGB}{150,60,0}
+
+\lstset{
+  language=C,
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecom}\itshape,
+  numberstyle=\tiny\color{gray},
+  numbers=left,
+  numbersep=8pt,
+  frame=single,
+  framesep=4pt,
+  rulecolor=\color{gray!40},
+  breaklines=true,
+  showstringspaces=false,
+  tabsize=4,
+  morekeywords={uint32_t,uint64_t,size_t}
+}
+
+\title{\textbf{Cache Lab 实验报告}}
+\author{计算机系统基础}
+\date{2026 年 12 月}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent 本实验围绕 CS:APP 第 6 章的高速缓存机制展开，包含四个部分：Part A 实现一个 LRU 缓存模拟器；Part B 用分块优化矩阵转置；Part C 用寄存器微核优化矩阵乘法；Bonus 通过黑盒探测推断未知缓存的全部参数。最终自动评测取得 \textbf{110/110} 满分，各部分 miss 数均低于满分阈值。
+\end{abstract}
+
+\section{实验概述}
+
+评测缓存为直接映射结构（Part B、C 使用）：$s=5$、$E=1$、$b=5$，即 32 个组、每组 1 行、块大小 $2^5=32$ 字节，可容纳 $32\times 32=1024$ 字节。每个缓存块恰好存放 $32/4=8$ 个 \texttt{int}。对于行宽为 $W$ 的矩阵，元素 $X[r][c]$ 的地址为 $\text{base}+4(Wr+c)$，其所在组为
+\[
+\text{set}(r,c)=\frac{Wr+c}{8}\pmod{32}.
+\]
+这一公式是 Part B、C 分析冲突 miss 的基础。
+
+\section{Part A：缓存模拟器}
+
+\subsection{实现思路}
+
+框架已完成参数解析、缓存分配与 trace 读取，只需补全 \texttt{access\_cache()}。一次访存的处理分为三步：
+
+\begin{enumerate}[leftmargin=2em]
+  \item \textbf{地址拆分}。标记位 $\text{tag}=\text{addr}\gg(s+b)$，组索引 $\text{set}=(\text{addr}\gg b)\mathbin{\&}(2^s-1)$。
+  \item \textbf{命中判定}。在该组的 $E$ 行中查找 \texttt{valid} 且 \texttt{tag} 相同的行。命中则 \texttt{hits++} 并刷新该行时间戳。
+  \item \textbf{缺失处理}。\texttt{misses++}，优先填入无效行；若组已满，则用 LRU 选出时间戳最小的行替换，同时 \texttt{evictions++}。
+\end{enumerate}
+
+LRU 用全局计数器 \texttt{tick} 实现：每次访存前自增并写入被访问行的 \texttt{last\_used}，数值越大表示越近被使用，替换时取最小值即可。
+
+\subsection{边界情况}
+
+参数范围允许 $s=0$ 与 $s+b=64$，这两种情况若直接移位会触发未定义行为，需单独处理：
+
+\begin{lstlisting}
+/* s+b==64 时 tag 占 0 位，避免 64 位移位 */
+if (s + b == 64) tag = 0;
+else             tag = addr >> (s + b);
+/* s==0 时只有一个组 */
+if (s == 0) set_index = 0;
+else set_index = (addr >> b) & (((uint64_t)1 << s) - 1);
+\end{lstlisting}
+
+\subsection{运行效果}
+
+\texttt{make} 无任何 warning，\texttt{./test-csim} 8 个测例的 hits、misses、evictions 与参考程序完全一致，原始分 27/27，折算为 Part A 的 \textbf{35/35}；verbose 输出与三个边界测例（$s=0$、$s+b=64$、$s+b=63$）也全部通过。
+
+\section{Part B：矩阵转置}
+
+目标是把 $A[N][M]$ 转置到 $B[M][N]$，并使直接映射缓存上的 miss 最少。核心技巧是\textbf{分块}：让工作集落在缓存内，同时精心安排访问顺序以减少直接映射缓存特有的冲突 miss。
+
+\subsection{32$\times$32}
+
+采用 $8\times8$ 分块。每个块内 A 的 8 行各占一个缓存块（共 8 块），B 的目标区域也是 8 块。由于 \texttt{-O0} 下逐元素语句会让 A、B 交替访问，而对角线上 A 块与 B 块映射到同组，会互相驱逐。解决方法是用 8 个局部变量先把 A 的一整行连续读入（A 块只 miss 一次），再统一写 B：
+
+\begin{lstlisting}
+for (k = i; k < i + 8; k++) {
+    t0 = A[k][j];   /* ... 一直到 t7 = A[k][j+7] */
+    B[j][k] = t0;   /* ... 一直到 B[j+7][k] = t7 */
+}
+\end{lstlisting}
+
+实测 miss 数为 \textbf{288}，低于满分阈值 300，得 \textbf{12/12}。
+
+\subsection{64$\times$64}
+
+行宽为 64 时，一个 $8\times8$ 块中 A 的 8 个缓存块只映射到 4 个组（$8k\bmod 32$ 周期为 4），块自身就会冲突，简单分块效果很差。因此采用“$8\times8$ 大框架 $+$ $4\times4$ 子块 $+$ B 内暂存”的方案：
+
+\begin{enumerate}[leftmargin=2em]
+  \item 处理 A 上半部分 4 行：左上 $4\times4$ 转置到 B 的最终位置，右上 $4\times4$ 先暂存到 B 的右上区域；
+  \item 处理 A 左下 $4\times4$ 到最终位置，同时把暂存的右上数据搬到 B 左下的最终位置；
+  \item 处理右下 $4\times4$。
+\end{enumerate}
+
+利用 B 中暂时空闲的区域做中转，避免了 A 块在 \texttt{tick} 周期内被反复驱逐。实测 miss 数为 \textbf{1228}，低于满分阈值 1300，得 \textbf{12/12}。
+
+\subsection{61$\times$67}
+
+不规则尺寸使用 $16\times16$ 分块，并在内层循环加上 $k<N$、$l<M$ 的边界判断，边缘块自动截断。实测 miss 数为 \textbf{1993}，低于满分阈值 2000，得 \textbf{16/16}。
+
+\section{Part C：矩阵乘法}
+
+计算 $C=A\times B$，只测 32$\times$32。朴素 \texttt{i-j-k} 中内层沿列读 B，每块只用一个元素就可能被替换，miss 超过 35000。
+
+\subsection{3$\times$4 寄存器微核}
+
+设计 $3\times4$ 微核：用 12 个累加器保存部分和（C 全程在寄存器，最后只写一次），另用 3 个变量在每个 $k$ 先把 A 的三个值读入，再访问 B，共 15 个非循环变量，满足 16 个的限制：
+
+\begin{lstlisting}
+for (k = 0; k < M; k++) {
+    a0 = A[i][k]; a1 = A[i+1][k]; a2 = A[i+2][k];
+    c00 += a0 * B[k][j];   /* 12 个累加器依次更新 */
+    ...
+}
+\end{lstlisting}
+
+先读 A 再读 B，使 A/B 同组冲突只可能驱逐“已读入变量、不再需要访存”的 A 块，从而避免重读。最后两行（30、31 行）用 $2\times4$ 边界微核处理。实测 miss 数为 \textbf{3748}，低于满分阈值 3999，得 \textbf{25/25}。
+
+\section{Bonus：缓存逆向}
+
+通过黑盒接口 \texttt{cache\_load}/\texttt{cache\_store} 推断 $b,s,E,\text{policy},\text{write\_allocate}$。需要特别注意：\texttt{cache\_load} 本身是真实访存、会改变替换状态，因此所有观测都采用“\textbf{flush 后独立实验 + 只读一个块 + 多次重复投票}”的方式。
+
+\subsection{各参数探测}
+
+\textbf{块偏移 $b$：}flush 后读入块 0，再依次探测偏移 $1,2,4,\ldots$，第一个 miss 的偏移即为 $2^b$。
+
+\textbf{相联度 $E$：}用 $2^9$ 块的大步长（不小于任何真实 $2^s$），使 16 个探测块全部落在组 0。对每个位置 $k$ 独立做“flush、读入 16 块、只读回块 $k$”，重复 50 次。LRU/FIFO 下存活块数恰为 $E$，RANDOM 下平均存活数趋近期望 $E$；最后把平均存活数\textbf{就近匹配到允许的离散候选} $\{1,2,3,4,5,6,8,12,16\}$。
+
+\textbf{组索引 $s$：}对候选步长 $2^{sc}$，读入 $2E$ 个块后只读回块 0。$sc<s$ 时块分散、块 0 存活（命中）；$sc\ge s$ 时块全部同组、块 0 被驱逐（miss）。第一个出现稳定 miss 的 $sc$ 即真实 $s$。
+
+\textbf{写分配：}flush 后对地址 0 做一次 \texttt{store}，再 \texttt{load} 同一地址：命中说明写缺失时调入了该块（\texttt{write\_allocate=1}），否则为 0。
+
+\subsection{替换策略与 LRU/FIFO 的分歧}
+
+先填满一组（块 $0\ldots E-1$），命中一次块 0，再调入新块 $E$，然后只读回块 1：
+
+\begin{itemize}[leftmargin=2em]
+  \item \textbf{LRU}：命中块 0 后其变为最新，最久未用的是块 1，新块驱逐块 1，读块 1 \textbf{miss}；
+  \item \textbf{FIFO}：命中不改变调入顺序，新块驱逐最早调入的块 0，块 1 仍在，读块 1 \textbf{hit}。
+\end{itemize}
+
+以 $E=4$ 为例，两者的分歧在“调入新块”这一步开始出现：LRU 换出块 1，FIFO 换出块 0。该序列重复 60 次，若结果完全一致则为对应的确定性策略，若结果出现混合则判定为 RANDOM——重复使 RANDOM 偶然伪装成确定性策略的概率极低。
+
+\subsection{运行效果}
+
+\texttt{test-solver} 在多个学号下均做到几何参数 8/8、写分配 8/8、替换策略 6/6（$E=1$ 的两个不评分），单次探测约 1.4\textendash2.2 万次，远低于 100 万上限，Bonus 得 \textbf{10/10}。
+
+\section{总评测结果}
+
+\texttt{python3 driver.py} 汇总如下，自动评测满分 110。
+
+\begin{center}
+\begin{tabular}{lrrr}
+\toprule
+项目 & 得分 & 满分 & miss 数 \\
+\midrule
+Csim correctness        & 35.000 & 35 & --- \\
+Trans perf 32$\times$32 & 12.000 & 12 & 288 \\
+Trans perf 64$\times$64 & 12.000 & 12 & 1228 \\
+Trans perf 61$\times$67 & 16.000 & 16 & 1993 \\
+Mul perf 32$\times$32   & 25.000 & 25 & 3748 \\
+Reverse-engineering     & 10.000 & 10 & --- \\
+\midrule
+\textbf{总分}           & \textbf{110.000} & 110 & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\end{document}

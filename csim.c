@@ -58,8 +58,67 @@ static void usage(const char *prog)
  */
 static void access_cache(uint64_t addr)
 {
-    (void)addr;
-    (void)tick;
+    uint64_t tag;
+    size_t set_index;
+    size_t base;
+    int i;
+    int hit_line = -1;
+    int empty_line = -1;
+    int victim = 0;
+    uint64_t victim_time;
+
+    /* s + b == 64 leaves zero tag bits; avoid a 64-bit shift. */
+    if (s + b == 64)
+        tag = 0;
+    else
+        tag = addr >> (s + b);
+
+    /* s == 0 gives a single set; build the mask without underflow. */
+    if (s == 0)
+        set_index = 0;
+    else
+        set_index = (size_t)((addr >> b) & (((uint64_t)1 << s) - 1));
+
+    base = set_index * (size_t)E;
+
+    for (i = 0; i < E; i++) {
+        if (cache[base + i].valid && cache[base + i].tag == tag) {
+            hit_line = i;
+            break;
+        }
+        if (empty_line == -1 && !cache[base + i].valid)
+            empty_line = i;
+    }
+
+    if (hit_line != -1) {
+        hits++;
+        cache[base + hit_line].last_used = ++tick;
+        if (verbose)
+            printf(" hit");
+        return;
+    }
+
+    /* Miss: fill an invalid line, otherwise evict the LRU line. */
+    misses++;
+    if (empty_line == -1) {
+        evictions++;
+        victim_time = cache[base].last_used;
+        for (i = 1; i < E; i++) {
+            if (cache[base + i].last_used < victim_time) {
+                victim_time = cache[base + i].last_used;
+                victim = i;
+            }
+        }
+        empty_line = victim;
+        if (verbose)
+            printf(" miss eviction");
+    } else if (verbose) {
+        printf(" miss");
+    }
+
+    cache[base + empty_line].valid = 1;
+    cache[base + empty_line].tag = tag;
+    cache[base + empty_line].last_used = ++tick;
 }
 
 /* replay - run every data access in the trace through the cache */

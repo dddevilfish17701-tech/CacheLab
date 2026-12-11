@@ -22,6 +22,74 @@ int is_mul(int M, int N, int A[N][M], int B[M][N], int C[N][N]);
 char mul_submit_desc[] = "Multiply submission";
 void mul_submit(int M, int N, int A[N][M], int B[M][N], int C[N][N])
 {
+	int i, j, k;
+	int a0, a1, a2;
+	int c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23;
+
+	/* 3 x 4 micro-kernel with A pre-read. At each k the three A values are
+	   loaded into a0..a2 before B is touched, so A/B set conflicts never
+	   force a reload. i blocks of 3 cover rows 0..29; the last two rows use
+	   a 2 x 4 boundary kernel. j blocks of 4 divide 32 exactly. */
+	for (i = 0; i + 2 < N; i += 3) {
+		for (j = 0; j < N; j += 4) {
+			c00 = c01 = c02 = c03 = c10 = c11 = c12 = c13 = 0;
+			c20 = c21 = c22 = c23 = 0;
+			for (k = 0; k < M; k++) {
+				a0 = A[i][k];
+				a1 = A[i + 1][k];
+				a2 = A[i + 2][k];
+				c00 += a0 * B[k][j];
+				c01 += a0 * B[k][j + 1];
+				c02 += a0 * B[k][j + 2];
+				c03 += a0 * B[k][j + 3];
+				c10 += a1 * B[k][j];
+				c11 += a1 * B[k][j + 1];
+				c12 += a1 * B[k][j + 2];
+				c13 += a1 * B[k][j + 3];
+				c20 += a2 * B[k][j];
+				c21 += a2 * B[k][j + 1];
+				c22 += a2 * B[k][j + 2];
+				c23 += a2 * B[k][j + 3];
+			}
+			C[i][j] = c00;
+			C[i][j + 1] = c01;
+			C[i][j + 2] = c02;
+			C[i][j + 3] = c03;
+			C[i + 1][j] = c10;
+			C[i + 1][j + 1] = c11;
+			C[i + 1][j + 2] = c12;
+			C[i + 1][j + 3] = c13;
+			C[i + 2][j] = c20;
+			C[i + 2][j + 1] = c21;
+			C[i + 2][j + 2] = c22;
+			C[i + 2][j + 3] = c23;
+		}
+	}
+
+	/* Boundary: 2 x 4 kernel for the last two rows (30, 31). */
+	for (j = 0; j < N; j += 4) {
+		c00 = c01 = c02 = c03 = c10 = c11 = c12 = c13 = 0;
+		for (k = 0; k < M; k++) {
+			a0 = A[30][k];
+			a1 = A[31][k];
+			c00 += a0 * B[k][j];
+			c01 += a0 * B[k][j + 1];
+			c02 += a0 * B[k][j + 2];
+			c03 += a0 * B[k][j + 3];
+			c10 += a1 * B[k][j];
+			c11 += a1 * B[k][j + 1];
+			c12 += a1 * B[k][j + 2];
+			c13 += a1 * B[k][j + 3];
+		}
+		C[30][j] = c00;
+		C[30][j + 1] = c01;
+		C[30][j + 2] = c02;
+		C[30][j + 3] = c03;
+		C[31][j] = c10;
+		C[31][j + 1] = c11;
+		C[31][j + 2] = c12;
+		C[31][j + 3] = c13;
+	}
 }
 
 /*
